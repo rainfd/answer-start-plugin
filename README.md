@@ -12,8 +12,3 @@
 dsh plugin --profile web add dsh-answer-start-plugin
 ```
 
-也可以直接使用 npm 安装包：
-
-```bash
-npm install dsh-answer-start-plugin
-```
