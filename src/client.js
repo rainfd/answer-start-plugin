@@ -1,3 +1,5 @@
+import React from 'react'
+
 export function apply(ctx) {
   const slots = ctx.get('slots')
   if (slots === undefined) return

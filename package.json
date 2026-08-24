@@ -1,7 +1,7 @@
 {
   "name": "dsh-answer-start-plugin",
   "version": "0.1.0",
-  "private": true,
+  "description": "Add a button to jump to the beginning of each DSH assistant answer.",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
@@ -9,13 +9,26 @@
     "./client": "./lib/client.js",
     "./package.json": "./package.json"
   },
+  "files": [
+    "README.md",
+    "cordis.patch.yml",
+    "lib/",
+    "package.json"
+  ],
+  "scripts": {
+    "build": "node scripts-build.mjs",
+    "test": "node test/formal-package-manifest.cjs && node test/formal-load-and-behavior.cjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "inject": []
-    },
-    "bundle": {
-      "patch": "./cordis.patch.yml"
     }
   }
 }
