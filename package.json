@@ -1,6 +1,6 @@
 {
   "name": "dsh-answer-start-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Add a button to jump to the beginning of each DSH assistant answer.",
   "type": "module",
   "main": "./lib/index.js",
