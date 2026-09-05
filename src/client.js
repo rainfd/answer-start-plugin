@@ -1,8 +1,9 @@
 import React from 'react'
 
+export const inject = ['slots']
+
 export function apply(ctx) {
-  const slots = ctx.get('slots')
-  if (slots === undefined) return
+  const slots = ctx.slots
 
   const buttonStyle = {
     width: '28px',

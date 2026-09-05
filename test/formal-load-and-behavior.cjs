@@ -9,7 +9,7 @@ const window = { __ModuleLoader__: { load(definition) {
   })
 } } }
 vm.runInNewContext(fs.readFileSync('lib/client.js', 'utf8'), { window })
-if (!exported || typeof exported.apply !== 'function') throw new Error('client bundle did not export apply')
+if (!exported || typeof exported.apply !== 'function' || !Array.isArray(exported.inject)) throw new Error('client bundle did not export apply/inject')
 
 const rows = []
 const scrollport = {
@@ -43,6 +43,7 @@ const slots = {
 }
 const ctx = {
   get(name) { return name === 'slots' ? slots : undefined },
+  slots,
   effect(callback) { return callback() },
 }
 exported.apply(ctx)
