@@ -37,17 +37,23 @@ rows.push(user, context, assistant, tail)
 const arrowButton = { closest(selector) { return selector === '[data-chat-anchor-key]' ? tail : null } }
 
 /* ---- re-run fixtures ---- */
-const snapshot = {
-  locations: { getTurn: (turn) => (turn === 8 ? ['user-1', 'assistant-1', 'tail-1'] : []) },
-  nodes: {
-    get(key) {
-      if (key === 'user-1') return { kind: 'user', content: [{ type: 'text', text: '  把 README 改好  ' }, { type: 'image' }] }
-      if (key === 'assistant-1') return { kind: 'assistant-step' }
-      return undefined
+function makeSnapshot(answerBlocks) {
+  return {
+    locations: { getTurn: (turn) => (turn === 8 ? ['user-1', 'assistant-1', 'tail-1'] : []) },
+    nodes: {
+      get(key) {
+        if (key === 'user-1') return { kind: 'user', data: { content: [{ type: 'text', text: '  把 README 改好  ' }, { type: 'image' }] } }
+        if (key === 'assistant-1') return { kind: 'assistant-step', data: { blocks: answerBlocks } }
+        return undefined
+      },
     },
-  },
-  timeline: { turnOrder: [7, 8] },
+    timeline: { turnOrder: [7, 8] },
+  }
 }
+/* Nothing delivered yet: the 429 / dead-connection case. */
+const snapshot = makeSnapshot([])
+/* A delivered prefix the Host kept in model history: the mid-answer case. */
+const snapshotWithAnswer = makeSnapshot([{ kind: 'text', text: '  ## 现状  ' }, { kind: 'reasoning', text: '思考' }])
 const calls = { prompt: [], cancel: 0, using: [], submissions: [] }
 const session = {
   getSnapshot: () => ({ openState: 'open', running: true }),
@@ -73,7 +79,7 @@ const rerunButton = { closest(selector) { return selector === '[data-turn-tail]'
 
 
 /** Apply the plugin against a session whose prompt behaves as given. */
-function applyWith(session, prompt) {
+function applyWith(session, prompt, view = snapshot) {
   const local = []
   const localSlots = {
     inject(_name, callback) { return callback() },
@@ -84,9 +90,21 @@ function applyWith(session, prompt) {
     slots: localSlots,
     sessions: {
       binding: (sessionId) => (sessionId === 'session-a' ? { sessionId, session } : undefined),
-      using: async (_id, _o, operation) => operation({ binding: { session: { ...session, prompt } } }),
+      // Record every prompt even when the test supplies its own behaviour, so
+      // assertions read this send rather than an earlier one.
+      using: async (_id, _o, operation) => operation({
+        binding: {
+          session: {
+            ...session,
+            prompt: async (content, mode, signal, requestId) => {
+              calls.prompt.push({ content, mode, requestId })
+              return prompt(content, mode)
+            },
+          },
+        },
+      }),
     },
-    uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => snapshot }) }) },
+    uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => view }) }) },
     effect(callback) { return callback() },
   })
   return local
@@ -132,7 +150,7 @@ if (scrollport.lastScroll.top !== 234) throw new Error(`unexpected target scroll
 /* ---- re-run sits beside ↑ in a completed Turn ---- */
 const completed = assistantRerunRender({ sessionId: 'session-a', messageId: 'message-1' })
 if (completed.type !== 'button' || completed.children[0] !== '↻') throw new Error('answer-rerun glyph is wrong')
-if (completed.props.title !== '重新执行这一轮（重发该轮的用户输入）') throw new Error('answer-rerun title is wrong')
+if (completed.props.title !== '继续这一轮（已输出则接着写，未输出则重发原输入）') throw new Error('answer-rerun title is wrong')
 if (completed.props['aria-label'] !== '重新执行这一轮') throw new Error('answer-rerun aria-label is wrong')
 if (entries[2].options.order !== 40 || entries[1].options.order !== 30) throw new Error('action row ordering changed')
 
@@ -153,16 +171,16 @@ async function click(rerender) {
   rerender().props.onClick({ currentTarget: rerunButton })
   await drain()
 }
-function checkSent() {
+function checkSent(expected) {
   if (calls.prompt.length !== 1) throw new Error(`expected one prompt, got ${calls.prompt.length}`)
   if (calls.prompt[0].mode !== 'queue') throw new Error(`unexpected prompt mode: ${calls.prompt[0].mode}`)
   const content = calls.prompt[0].content
-  if (content.length !== 1 || content[0].type !== 'text' || content[0].text !== '把 README 改好') {
+  if (content.length !== 1 || content[0].type !== 'text' || content[0].text !== expected) {
     throw new Error(`unexpected prompt content: ${JSON.stringify(content)}`)
   }
   if (calls.cancel !== 1) throw new Error(`expected one cancel of the running Turn, got ${calls.cancel}`)
   const submission = calls.submissions.at(-1)
-  if (submission === undefined || submission.mode !== 'queue' || submission.text !== '把 README 改好') {
+  if (submission === undefined || submission.mode !== 'queue' || submission.text !== expected) {
     throw new Error(`unexpected submission echo: ${JSON.stringify(submission)}`)
   }
   if (calls.prompt[0].requestId !== `request-${calls.submissions.length}`) throw new Error('prompt did not carry the echo identity')
@@ -174,13 +192,29 @@ function checkSent() {
 const tailGlyph = () => tailRow.children[1]
 const assistantGlyph = () => completed
 void (async () => {
+  /* Nothing was delivered, so the Turn's own opening text is re-sent. */
   await click(tailGlyph)
-  checkSent()
+  checkSent('把 README 改好')
   await click(assistantGlyph)
-  checkSent()
+  checkSent('把 README 改好')
+
+  /* A delivered prefix stays in model history, so the click asks to continue
+     it rather than replaying the prompt and losing that prefix. */
+  calls.submissions.length = 0
+  calls.prompt.length = 0
+  const answeredCtx = applyWith(session, async () => ({ ok: true }), snapshotWithAnswer)
+  const answered = answeredCtx.find(candidate => candidate.options.name === 'conversation.chat.turnTail')
+    .render({ ...closingTail, turn: { turn: 8, data: { get: () => ({ closing: null }) } } })
+  answered.children[1].props.onClick({ currentTarget: rerunButton })
+  await drain()
+  if (calls.prompt.length !== 1) throw new Error(`expected one prompt, got ${calls.prompt.length}`)
+  if (calls.prompt[0].content[0].text !== '继续') {
+    throw new Error(`a Turn with delivered output must continue, not replay: ${JSON.stringify(calls.prompt[0].content)}`)
+  }
 
   /* ---- a rejected send retires its echo and reports the failure ---- */
   calls.abandoned = 0
+  calls.submissions.length = 0
   const rejectCtx = applyWith(session, async () => ({ ok: false, error: { code: 'RATE_LIMIT', message: 'too many requests' } }))
   const rejected = rejectCtx.find(candidate => candidate.options.name === 'conversation.chat.turnTail').render(closingTail)
   rejected.children[1].props.onClick({ currentTarget: rerunButton })
@@ -189,6 +223,7 @@ void (async () => {
 
   /* ---- a thrown send abandons its echo so no phantom turn is left behind ---- */
   calls.abandoned = 0
+  calls.submissions.length = 0
   const throwCtx = applyWith(session, async () => { throw new Error('transport down') })
   const thrown = throwCtx.find(candidate => candidate.options.name === 'conversation.chat.turnTail').render(closingTail)
   thrown.children[1].props.onClick({ currentTarget: rerunButton })
