@@ -27,3 +27,11 @@ npm test        # 包清单校验 + 加载/行为测试
 ```
 
 修改客户端逻辑后，重新构建，并把 `lib/` 与 `package.json` 同步到 profile 的 `node_modules/dsh-answer-start-plugin/`；客户端插件会热重载。
+
+## 测试
+
+`npm test` 跑三层：
+
+1. `test/formal-package-manifest.cjs` — 包清单与构建产物存在性。
+2. `test/formal-load-and-behavior.cjs` — 用 stub 装载 bundle，验证两个按钮的渲染、位次、取消/重发、回显作废等行为。
+3. `test/real-turn-replay.cjs` — 把真实 DSH 会话日志里两个轮次的裁剪副本（`test/fixtures-real-turns.json`）回放进构建产物。其中一个轮次以 402 余额耗尽结束、没有任何可见输出，另一个已输出正文；这个测试锁定了「无输出重发、有输出接着写」的分支，正是人造 fixture 曾经漏掉的部分。

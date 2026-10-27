@@ -17,7 +17,7 @@
   ],
   "scripts": {
     "build": "node scripts-build.mjs",
-    "test": "node test/formal-package-manifest.cjs && node test/formal-load-and-behavior.cjs"
+    "test": "node test/formal-package-manifest.cjs && node test/formal-load-and-behavior.cjs && node test/real-turn-replay.cjs"
   },
   "publishConfig": {
     "access": "public"

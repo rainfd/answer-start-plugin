@@ -1,0 +1,75 @@
+{
+ "1": {
+  "keys": [
+   "user-1",
+   "tail-1"
+  ],
+  "nodes": {
+   "user-1": {
+    "kind": "user",
+    "data": {
+     "content": [
+      {
+       "type": "text",
+       "text": "经常有各种原因导致会话中断，例如网络波动、dsh重启、余额耗尽，api 429等等，要加一个按钮让会话重新执行，位置就在原来添加的按钮的旁边"
+      }
+     ]
+    }
+   },
+   "tail-1": {
+    "kind": "turn-tail",
+    "data": {
+     "turn": 1
+    }
+   }
+  }
+ },
+ "3": {
+  "keys": [
+   "user-3",
+   "assistant-3-2441",
+   "tail-3"
+  ],
+  "nodes": {
+   "user-3": {
+    "kind": "user",
+    "data": {
+     "content": [
+      {
+       "type": "text",
+       "text": "如果是中间输出中断了，需要把整个输入重新发一次？"
+      }
+     ]
+    }
+   },
+   "assistant-3-2441": {
+    "kind": "assistant-step",
+    "data": {
+     "status": "settled",
+     "blocks": [
+      {
+       "kind": "reasoning",
+       "text": "The user asks: \"如果是中间输出中断了，需要把整个输入重新发一次？\" — \"If the output was interrupted mid-way, do we need to re-send the entire input again?\"\n\nThis is a design question about my implementation. The user is pointing out a real concern: my implementation re-sends the whole original user prompt as a new turn. If the assistant was mid-output (e.g., produced half an answer, or did some tool calls then got interrupted), re-sending the whole prompt means:\n1. The model sees the original prompt twice (the new one plus the partially answered one in history), which could work but wastes tokens and may confuse.\n2. All the work done in the interrupted turn (tool calls, file edits, partial analysis) is retained in history — so re-sending just the prompt actually does give continuity: the model sees \"user asked X, then I did tools and got cut off\" and now \"user asks X again\". That's typically enough — the model will resume.\n\nBut is there a better approach? Options:\n1. Re-send the original input (current) — model resumes from history including partial work.\n2. Send a \"continue\" instruction — e.g. a short prompt like \"继续\" — cheaper and clearer. But \"继续\" as a user message may be ambiguous, and the turn would be resumed by the model reading history. Actually, DSH might not have a native \"continue\" — earlier reconnaissance said there is no `/continue` command.\n3. Use `steer` mode if turn is still running... no.\n\nLet me think about what's actually best and what the user is really asking. They might just be asking a clarifying question: \"does it re-send the entire input?\" And expecting either \"yes, that's the design, and here's why it's fine\" or \"good point, let me change it to send a continuation prompt.\"\n\nI should investigate how DSH handles this. Key facts to check:\n- Is there any host-side \"resume interrupted turn\" capability? Earlier reconnaissance said no regenerate/resume RPC, no /continue command.\n- What does the interrupted turn look like in history? `turn/end` with reason `{kind:'interrupted'}`. The partial assistant message is frozen. Does the model see it in history? Presumably yes — assistant message with partial blocks is in session log. So a subsequent prompt lets the model continue naturally.\n\nImportant consideration: if the interruption happened mid-tool-call (e.g., tool call started but no result), replaying the prompt is actually the correct approach because the history has an unresolved tool call state. Actually let me check: if `turn/end` interrupted mid-tool, the session format may synthesize tool results or mark them. Let me check the host code for how interrupted turns are closed, particularly what happens to pending tool calls.\n\nAlso relevant: is repeating the whole user text actually harmful? Token cost: the text is in history anyway (once). Re-sending adds it a second time. For a long prompt that's a small cost. But it also changes semantics: the model may think the user is re-asking, and there's a risk of duplicate work (redoing tool calls) if the history's partial work looks incomplete.\n\nA smarter approach: send a *continuation instruction* instead — something like \"继续（上文在 X 处中断，请接着完成）\" — which is cheaper and semantically accurate. But that has a risk: if the session is cold/restarted and the visible context is fine, still works. Since history is intact, \"继续\" is understandable.\n\nBut wait — there's a subtlety. For the *most common* case in the user's request (network drop, dsh restart, quota exhaustion, 429), the session state on host may be \"turn still open\" or \"interrupted\". After a dsh restart, the turn is closed as interrupted. The partial output is in history. So \"继续\" works.\n\nHowever, there's a case where re-sending the full input is genuinely better: if the interruption happened *before* any assistant output (e.g., 429 at the very start, or request failed immediately). Then history has the user message but no assistant response — and actually in that case, does the user message stay in history? Yes, `user/message` is durable. So sending anything would give \"user asked X, no answer, user says 继续\" — the model would then answer X. That works too, though \"重发原输入\" is more natural.\n\nHmm, but there's a nasty edge: what if the user message was NOT durably admitted (e.g., interrupted before admission)? Then history has nothing and \"继续\" is meaningless. So the robust approach needs to check whether the turn actually has the user message durably.\n\nLet me actually investigate the code to give a fact-based answer rather than speculation. Key things to check:\n1. What `turn/end` reason interrupted means and whether partial assistant content is persisted.\n2. Whether pending tool calls get synthesized results on interruption (else the next prompt could error with unresolved tool calls).\n3. Whether there's any existing \"continue/resume\" affordance in the UI (e.g., a retry button on TurnError).\n\nLet me look at TurnErrorItem / retry in UI, and the interruption path in host.\n\nActually — I should be careful about scope. The user asked a question. The best response: investigate, answer honestly what my implementation does, explain the tradeoff, and offer/implement the better option. Given they're pointing it out, they likely want the smarter behavior: send a continuation rather than the whole input, OR at least be told why re-sending the entire input is actually correct/needed.\n\nLet me research first.\n\nLet me look for:\n- `interrupted` handling in session-format / agent loop: what gets written.\n- Whether assistant partial blocks are persisted as `assistant/message` durable with partial content, or only as chunks (live-chunk, transient). This is crucial! Earlier: \"interrupted assistant message nodes carry no messageId\" — that means the partial assistant content is synthesized from live chunks at close time, NOT a durable `assistant/message`. If the partial output is only transient (not persisted), then after a dsh restart it's GONE. In that case, re-sending the whole input is completely necessary — there's no partial answer in history to continue from!\n\nThat's the key insight. Let me verify: `AssistantMessageNode.messageId` \"Absent only on synthetic interruption fallbacks assembled from chunks without a durable assistant message.\" So on interruption, the visible partial answer is synthesized from `assistant/live-chunk` events — which are transient, not persisted. So after a restart, that partial answer disappears from history.\n\nWait, but the frozen partial is rendered in the session view... which comes from the event window. If live chunks are transient, they only exist in the live window, not persisted. So after restart, the partial text is gone; the history just shows user message then interrupted turn/end. So re-sending the full input is the ONLY way to get the model to redo the work — because the partial work isn't in history.\n\nHmm, but tool calls are durable (`tool/call`, `tool/result`). So if the interruption happened after some tool calls, those ARE in history. So re-sending the full prompt gives the model: \"user asked X; I called tools A, B (results present); [no final answer]; user asks X again\" → it will likely continue using the tool results, not redo everything. Good.\n\nBut if interruption happened mid-text (no tool calls), history has: user asks X, interrupted. Re-sending X → model answers X. Equivalent to retry. Good.\n\nSo: re-sending the whole input is correct and necessary. The alternative \"send 继续\" would be cheaper but relies on the model inferring the original request — it can read the user message in history, so it'd work, but for the case where the answer is very long and the model was mid-answer, \"继续\" with a fresh turn... the model will start over from scratch because the partial text isn't in history. That's actually a downside of \"继续\": the model re-reads the original request and may produce a *different* answer, and would think \"user wants me to continue\" but see no prior attempt beyond tool calls.\n\nActually, hold on. There's a subtle but important point: re-sending the original input makes it look like the user is asking twice in a row. Some models handle this well; some may say \"as I said before...\" but since the previous answer is truncated/absent, it will just answer. Fine.\n\nBetter refinement: annotate the re-sent text so the model understands this is a re-execution, e.g. append a short note. But that pollutes the user's message and changes what's sent. Hmm.\n\nLet me actually verify the persistence facts before answering. Let me grep.\n\nI'll check:\n1. `assistant/live-chunk` transient vs persisted.\n2. What happens on interruption: does the host persist a partial `assistant/message`?\n3. Do interrupted tool calls get synthesized results?\n\nLet me do this research.\n\nAlso worth checking: is there an existing \"重试\" (retry) affordance for error turns in DSH UI (TurnErrorItem)? If the built-in UI has a retry button for errors, maybe I should reuse the same semantics. Let me check TurnErrorItem.\n\nLet me run these greps."
+      },
+      {
+       "kind": "text",
+       "text": "这个问题很关键，它决定了重新执行到底该发什么内容。我先查清宿主在中断时究竟保存了什么，再决定。"
+      },
+      {
+       "kind": "tool-call",
+       "callId": null,
+       "name": "bash",
+       "argsRaw": ""
+      }
+     ]
+    }
+   },
+   "tail-3": {
+    "kind": "turn-tail",
+    "data": {
+     "turn": 3
+    }
+   }
+  }
+ }
+}
