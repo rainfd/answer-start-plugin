@@ -1,6 +1,6 @@
 import React from 'react'
 
-export const inject = ['slots']
+export const inject = ['slots', 'sessions', 'uiConversation']
 
 export function apply(ctx) {
   const slots = ctx.slots
@@ -18,6 +18,50 @@ export function apply(ctx) {
     color: 'var(--dsw-alias-label-tertiary)',
     cursor: 'pointer',
     font: '600 17px/1 var(--ds-font-family-sans, sans-serif)',
+  }
+
+  // The rerun glyph is smaller than the arrow, so it keeps its own size.
+  const rerunStyle = { ...buttonStyle, font: '600 15px/1 var(--ds-font-family-sans, sans-serif)' }
+
+  // A completed Turn already renders the standard action row (copy / branch /
+  // this plugin's arrow). A Turn that closed without a durable assistant
+  // message — interrupted, cancelled, or failed — renders no such row, so the
+  // rerun control brings a look-alike row of its own into the Turn tail.
+  const tailRowStyle = {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    height: '28px',
+    marginTop: '4px',
+    marginLeft: '-6px',
+  }
+
+  function notify(message) {
+    if (typeof document === 'undefined') return
+    const toast = document.createElement('div')
+    toast.textContent = message
+    toast.style.cssText = [
+      'position:fixed',
+      'left:50%',
+      'bottom:96px',
+      'transform:translateX(-50%)',
+      'max-width:60vw',
+      'padding:8px 14px',
+      'border-radius:8px',
+      'background:var(--dsw-alias-bg-overlay,rgba(32,32,36,0.92))',
+      'color:var(--dsw-alias-label-primary,#fff)',
+      'font:13px/1.4 var(--ds-font-family-sans,sans-serif)',
+      'z-index:2147483000',
+      'pointer-events:none',
+      'opacity:0',
+      'transition:opacity 120ms ease',
+    ].join(';')
+    document.body.appendChild(toast)
+    requestAnimationFrame(() => { toast.style.opacity = '1' })
+    setTimeout(() => {
+      toast.style.opacity = '0'
+      setTimeout(() => { toast.remove() }, 220)
+    }, 2600)
   }
 
   function findScrollport(element) {
@@ -63,14 +107,132 @@ export function apply(ctx) {
     resolved.scrollport.scrollTo({ top: nextTop, behavior: 'smooth' })
   }
 
+  function chatTargetOf(sessionId) {
+    const binding = ctx.sessions.binding(sessionId)
+    if (binding === undefined) return null
+    return ctx.uiConversation.binding(binding).target('chat')
+  }
+
+  /** The text one Turn was opened with: its first human message. */
+  function turnText(snapshot, turn) {
+    if (snapshot === undefined) return null
+    for (const key of snapshot.locations.getTurn(turn)) {
+      const node = snapshot.nodes.get(key)
+      if (node === undefined || (node.kind !== 'user' && node.kind !== 'steering')) continue
+      const parts = []
+      for (const block of node.content ?? []) {
+        const text = block !== null && typeof block === 'object'
+          && (block.kind === 'text' || block.type === 'text')
+          && typeof block.text === 'string'
+          ? block.text
+          : null
+        if (text !== null) parts.push(text)
+      }
+      const joined = parts.join('\n').trim()
+      if (joined !== '') return joined
+    }
+    return null
+  }
+
+  /**
+   * Re-send the Turn's opening user text as a fresh Turn, so an interrupted
+   * conversation continues no matter why it stopped: network loss, a dsh
+   * restart, an exhausted balance, or an API 429. Re-running the newest Turn
+   * first cancels its still-attached execution, because the click means
+   * "execute this again", not "append behind the stuck one".
+   */
+  async function rerunTurn(sessionId, turn) {
+    const target = chatTargetOf(sessionId)
+    const snapshot = target === null ? undefined : target.getSnapshot()
+    const text = snapshot === undefined ? null : turnText(snapshot, turn)
+    if (text === null) {
+      notify('找不到这一轮的用户输入，无法重新执行')
+      return
+    }
+    const newest = snapshot.timeline.turnOrder[snapshot.timeline.turnOrder.length - 1] === turn
+    try {
+      await ctx.sessions.using(sessionId, { source: 'answer-rerun' }, async (reference) => {
+        const session = reference.binding.session
+        const state = session.getSnapshot()
+        if (state.openState !== 'open') throw new Error(`会话未就绪（${state.openState}），请稍后重试`)
+        if (state.running && newest) {
+          const cancelled = await session.cancel()
+          if (!cancelled.ok) throw new Error(`停止当前执行失败：${cancelled.error.code}: ${cancelled.error.message}`)
+        }
+        // Registering the local echo before the RPC is what makes the click
+        // visible immediately, and what retires a rejected send instead of
+        // leaving a phantom turn behind.
+        const submission = session.beginSubmission({ mode: 'queue', text, attachments: [] })
+        let result
+        try {
+          result = await session.prompt([{ type: 'text', text }], 'queue', undefined, submission.requestId)
+        } catch (error) {
+          submission.abandon()
+          throw error
+        }
+        if (!result.ok) throw new Error(`重新执行失败：${result.error.code}: ${result.error.message}`)
+      })
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  function rerunFromButton(button, sessionId) {
+    const row = button.closest('[data-turn-tail]')
+    const turn = row === null ? Number.NaN : Number(row.getAttribute('data-turn-tail'))
+    if (!Number.isSafeInteger(turn) || turn < 0) {
+      notify('定位不到这一轮对话，无法重新执行')
+      return
+    }
+    void rerunTurn(sessionId, turn)
+  }
+
+  const arrowGlyph = () => React.createElement('button', {
+    type: 'button',
+    title: '回到回答开头',
+    'aria-label': '回到回答开头',
+    style: buttonStyle,
+    onClick(event) { moveToAnswer(event.currentTarget) },
+  }, '↑')
+
+  const rerunGlyph = sessionId => React.createElement('button', {
+    type: 'button',
+    title: '重新执行这一轮（重发该轮的用户输入）',
+    'aria-label': '重新执行这一轮',
+    style: rerunStyle,
+    onClick(event) { rerunFromButton(event.currentTarget, sessionId) },
+  }, '↻')
+
+  const AssistantRerun = (props) => rerunGlyph(props.sessionId)
+
+  /** Whether this Turn already renders the standard action row that hosts the arrow. */
+  function hasActionsRow(turn) {
+    const closing = turn?.data?.get('turn-tail')?.closing
+    return closing !== null && closing !== undefined && closing.finalNode?.messageId !== undefined
+  }
+
+  // Interruption-frozen Turns carry no durable assistant message, so the
+  // assistant-actions slot never renders for them and the arrow is missing
+  // too. This tail entry then supplies the whole 28px action row itself, so
+  // both controls stay together exactly as they are on a completed Turn.
+  const TurnTailRerun = (props) => {
+    if (hasActionsRow(props.turn) || typeof props.sessionId !== 'string') return null
+    return React.createElement('div', { style: tailRowStyle },
+      arrowGlyph(), rerunGlyph(props.sessionId))
+  }
+
+  ctx.effect(() => slots.inject('conversation.chat.turnTail', () => slots.register(
+    { name: 'conversation.chat.turnTail', id: 'answer-rerun', order: 40, label: '重新执行这一轮' },
+    TurnTailRerun,
+  )))
+
   ctx.effect(() => slots.inject('conversation.chat.assistant-actions', () => slots.register(
     { name: 'conversation.chat.assistant-actions', id: 'answer-start', order: 30, label: '回到回答开头' },
-    () => React.createElement('button', {
-      type: 'button',
-      title: '回到回答开头',
-      'aria-label': '回到回答开头',
-      style: buttonStyle,
-      onClick(event) { moveToAnswer(event.currentTarget) },
-    }, '↑'),
+    arrowGlyph,
+  )))
+
+  ctx.effect(() => slots.inject('conversation.chat.assistant-actions', () => slots.register(
+    { name: 'conversation.chat.assistant-actions', id: 'answer-rerun', order: 40, label: '重新执行这一轮' },
+    AssistantRerun,
   )))
 }
