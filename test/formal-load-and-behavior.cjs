@@ -150,7 +150,7 @@ if (scrollport.lastScroll.top !== 234) throw new Error(`unexpected target scroll
 /* ---- re-run sits beside ↑ in a completed Turn ---- */
 const completed = assistantRerunRender({ sessionId: 'session-a', messageId: 'message-1' })
 if (completed.type !== 'button' || completed.children[0] !== '↻') throw new Error('answer-rerun glyph is wrong')
-if (completed.props.title !== '继续这一轮（已输出则接着写，未输出则重发原输入）') throw new Error('answer-rerun title is wrong')
+if (completed.props.title !== '继续或重新执行这一轮（中断则续跑，已完整回答则需再点一次确认）') throw new Error('answer-rerun title is wrong')
 if (completed.props['aria-label'] !== '重新执行这一轮') throw new Error('answer-rerun aria-label is wrong')
 if (entries[2].options.order !== 40 || entries[1].options.order !== 30) throw new Error('action row ordering changed')
 

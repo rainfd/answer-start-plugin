@@ -6,10 +6,11 @@
  * - turn 1 ended with a 402 `insufficient_balance`. The Host recorded only an
  *   `assistant/attempt` whose stream holds `usage`/`finish`, so the Turn
  *   delivered no visible text and there is nothing to continue from.
- * - turn 3 delivered real assistant text before it ended.
+ * - turn 3 ended `completed` after delivering real assistant text.
  *
- * These two cases are the reason the control cannot simply replay the prompt:
- * only the first one has nothing in model history.
+ * Between them they pin the extremes of the control: a Turn with nothing to
+ * continue from must replay its prompt, and a Turn that already answered in
+ * full must not be quietly extended.
  */
 const fs = require('fs')
 const vm = require('vm')
@@ -24,28 +25,41 @@ vm.runInNewContext(fs.readFileSync('lib/client.js', 'utf8'), { window })
 
 const fixture = JSON.parse(fs.readFileSync('test/fixtures-real-turns.json', 'utf8'))
 
+const ENVELOPE = '经常有各种原因导致会话中断，例如网络波动、dsh重启、余额耗尽，api 429等等，要加一个按钮让会话重新执行，位置就在原来添加的按钮的旁边'
+const QUESTION = '如果是中间输出中断了，需要把整个输入重新发一次？'
+
 function snapshotFor(turn) {
   const f = fixture[String(turn)]
   if (f === undefined) throw new Error(`no fixture for turn ${turn}`)
   const nodes = new Map(Object.entries(f.nodes))
+  const tailData = { turn, closing: null }
+  const location = {
+    turn,
+    end: f.end,
+    data: { get: (key) => (key === 'turn-tail' ? tailData : undefined) },
+  }
   return {
     locations: { getTurn: (candidate) => (candidate === turn ? f.keys : []) },
     nodes: { get: (key) => nodes.get(key) },
-    timeline: { turnOrder: [1, 3] },
+    // `timeline.turns` carries the Turn's recorded end reason. Reading only the
+    // nodes cannot tell a normally completed Turn from a cut-off one.
+    timeline: { turnOrder: [1, 3], turns: new Map([[turn, location]]) },
   }
 }
 
 const calls = { prompt: [], retain: [] }
 
-function clickRerun(turn) {
+/**
+ * Mount one plugin instance over a snapshot, and return a clicker bound to it.
+ * The two-click re-answer confirmation lives in the plugin's own state, so both
+ * clicks must hit the same instance — a fresh mount per click would reset it.
+ */
+function mount(turn) {
   const snapshot = snapshotFor(turn)
   const session = {
     getSnapshot: () => ({ openState: 'open', running: false }),
     cancel: async () => ({ ok: true }),
-    beginSubmission: (input) => {
-      calls.prompt.length = 0
-      return { requestId: `request-${turn}`, abandon() {} }
-    },
+    beginSubmission: () => ({ requestId: `request-${turn}`, abandon() {} }),
     prompt: async (content, mode) => { calls.prompt.push({ content, mode }); return { ok: true } },
   }
   const entries = []
@@ -64,13 +78,16 @@ function clickRerun(turn) {
       },
     },
     uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => snapshot }) }) },
-    effect: (callback) => callback(),
+    effect(callback) { return callback() },
   })
   const tail = entries.find(candidate => candidate.options.name === 'conversation.chat.turnTail')
   if (tail === undefined) throw new Error('turnTail entry is missing')
-  const row = tail.render({ turn: { turn, data: { get: () => ({ closing: null }) } }, seq: 1, sessionId: 'session-a' })
-  if (row === null) throw new Error(`the interrupted Turn ${turn} renders no action row`)
-  row.children[1].props.onClick({ currentTarget: { closest: () => ({ getAttribute: () => String(turn) }) } })
+  return () => {
+    const row = tail.render({ turn: { turn, data: { get: () => ({ closing: null }) } }, seq: 1, sessionId: 'session-a' })
+    if (row === null) throw new Error(`Turn ${turn} renders no action row`)
+    calls.prompt.length = 0
+    row.children[1].props.onClick({ currentTarget: { closest: () => ({ getAttribute: () => String(turn) }) } })
+  }
 }
 
 function sentText() {
@@ -85,21 +102,32 @@ async function drain() { await new Promise((resolve) => setImmediate(resolve)) }
 
 void (async () => {
   /* The 402 Turn delivered nothing, so its own prompt is re-sent verbatim. */
-  clickRerun(1)
+  const clickFailed = mount(1)
+  clickFailed()
   await drain()
   const replayed = sentText()
-  if (replayed !== '经常有各种原因导致会话中断，例如网络波动、dsh重启、余额耗尽，api 429等等，要加一个按钮让会话重新执行，位置就在原来添加的按钮的旁边') {
+  if (replayed !== ENVELOPE) {
     throw new Error(`the no-output Turn must re-send its prompt, got: ${JSON.stringify(replayed)}`)
   }
 
-  /* The Turn that answered stays in history, so continuing is the only send
-     that neither duplicates the question nor discards the delivered text. */
-  clickRerun(3)
+  /* A completed Turn needs no repair. One click must not append anything, so an
+     accidental press cannot put a duplicate question into the transcript. */
+  const clickDone = mount(3)
+  clickDone()
   await drain()
-  const continued = sentText()
-  if (continued !== '继续') throw new Error(`the answered Turn must continue, got: ${JSON.stringify(continued)}`)
+  if (calls.prompt.length !== 0) {
+    throw new Error(`a completed Turn must not send on the first click, got: ${JSON.stringify(calls.prompt[0].content)}`)
+  }
 
-  if (calls.retain.length !== 2 || calls.retain.some(source => source !== 'answer-rerun')) {
+  /* The second click inside the window is the deliberate re-answer. */
+  clickDone()
+  await drain()
+  const redone = sentText()
+  if (redone !== QUESTION) {
+    throw new Error(`the second click must re-ask the original prompt, got: ${JSON.stringify(redone)}`)
+  }
+
+  if (calls.retain.some(source => source !== 'answer-rerun')) {
     throw new Error(`unexpected retain sources: ${JSON.stringify(calls.retain)}`)
   }
 

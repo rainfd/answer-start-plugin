@@ -22,6 +22,17 @@
      "turn": 1
     }
    }
+  },
+  "end": {
+   "data": {
+    "reason": {
+     "kind": "error",
+     "error": {
+      "message": "402: {\"message\":\"Reach Limit: no active credit bucket (request id: 2026102716110397068962Rd6XGscl)\",\"type\":\"insufficient_balance\",\"param\":\"\",\"code\":\"insufficient_balance\"}",
+      "code": "QUOTA"
+     }
+    }
+   }
   }
  },
  "3": {
@@ -68,6 +79,13 @@
     "kind": "turn-tail",
     "data": {
      "turn": 3
+    }
+   }
+  },
+  "end": {
+   "data": {
+    "reason": {
+     "kind": "completed"
     }
    }
   }
