@@ -12,3 +12,4 @@
 dsh plugin --profile web add dsh-answer-start-plugin
 ```
 
+Multi-SA PR 链路已验证（2026-11-29）
