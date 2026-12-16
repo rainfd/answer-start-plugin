@@ -2,13 +2,16 @@ const fs = require('fs')
 const vm = require('vm')
 
 let exported
+class FakeEvent {
+  constructor(type, init = {}) { this.type = type; this.bubbles = init.bubbles === true }
+}
 const window = { __ModuleLoader__: { load(definition) {
   exported = definition.factory((name) => {
     if (name === 'react') return { createElement: (type, props, ...children) => ({ type, props, children }) }
     throw new Error(`unexpected dependency: ${name}`)
   })
 } } }
-vm.runInNewContext(fs.readFileSync('lib/client.js', 'utf8'), { window })
+vm.runInNewContext(fs.readFileSync('lib/client.js', 'utf8'), { window, Event: FakeEvent })
 if (!exported || typeof exported.apply !== 'function' || !Array.isArray(exported.inject)) throw new Error('client bundle did not export apply/inject')
 
 /* ---- scroll fixtures for the answer-start (↑) button ---- */
@@ -146,6 +149,97 @@ if (arrow.children[0] !== '↑') throw new Error('answer-start glyph changed')
 arrow.props.onClick({ currentTarget: arrowButton })
 if (!scrollport.lastScroll || scrollport.lastScroll.behavior !== 'smooth') throw new Error('scroll behavior was not smooth')
 if (scrollport.lastScroll.top !== 234) throw new Error(`unexpected target scrollTop: ${scrollport.lastScroll.top}`)
+
+/* ---- ↑ targets its own Turn's laid-out answer, not a folded process row ----
+   A completed Turn folds its reasoning rows with `hidden`, which keeps them in
+   the DOM at zero height. The first assistant row is therefore not the answer,
+   and a Turn opened by a steering/batch input has no user row to walk back to.
+   The action row names its Turn, so resolution must use that number. */
+function foldedRow(kind, top, turn, hidden = false) {
+  return {
+    parentElement: null,
+    getAttribute(name) {
+      if (name === 'data-chat-flow-kind') return kind
+      if (name === 'data-chat-turn') return String(turn)
+      if (name === 'data-chat-anchor-key') return `${kind}-${turn}-${top}`
+      return null
+    },
+    closest(selector) {
+      if (selector === '[hidden]') return hidden ? {} : null
+      return null
+    },
+    getBoundingClientRect: () => ({ top }),
+  }
+}
+function foldedButton(tail, turn) {
+  return {
+    closest(selector) {
+      if (selector === '[data-chat-anchor-key]') return tail
+      if (selector === '[data-turn-tail]') {
+        return { getAttribute: name => (name === 'data-turn-tail' ? String(turn) : null) }
+      }
+      return null
+    },
+  }
+}
+const foldedRows = [
+  foldedRow('user', 100, 1),
+  foldedRow('assistant-step', 150, 1, true),
+  foldedRow('assistant-step', 500, 1),
+  foldedRow('turn-tail', 800, 1),
+  // Turn 2 starts without a user row: a steering/batch claim opens it.
+  foldedRow('assistant-step', 900, 2, true),
+  foldedRow('assistant-step', 1200, 2),
+  foldedRow('turn-tail', 1500, 2),
+]
+const foldedScrollport = {
+  parentElement: null,
+  scrollHeight: 2000,
+  clientHeight: 500,
+  scrollTop: 100,
+  getBoundingClientRect: () => ({ top: 50 }),
+  scrollTo(options) { this.lastScroll = options },
+  querySelectorAll: () => foldedRows,
+}
+for (const row of foldedRows) row.parentElement = foldedScrollport
+arrow.props.onClick({ currentTarget: foldedButton(foldedRows[3], 1) })
+if (foldedScrollport.lastScroll?.top !== 534) {
+  throw new Error(`↑ must skip the folded reasoning row of Turn 1: ${foldedScrollport.lastScroll?.top}`)
+}
+foldedScrollport.lastScroll = undefined
+arrow.props.onClick({ currentTarget: foldedButton(foldedRows[6], 2) })
+if (foldedScrollport.lastScroll?.top !== 1234) {
+  throw new Error(`↑ must stay inside Turn 2 without a user row: ${foldedScrollport.lastScroll?.top}`)
+}
+
+/* ---- at the floor, ↑ lands now and releases tail follow ----
+   The Conversation keeps following the tail until it samples reader movement
+   500 ms later. A Turn streaming in that window would pull the view back, so
+   the click must settle its landing immediately instead of racing a smooth
+   animation it is about to lose. */
+const floorRows = [
+  foldedRow('user', -600, 3),
+  foldedRow('assistant-step', -200, 3),
+  foldedRow('turn-tail', 400, 3),
+]
+const floorScrollport = {
+  parentElement: null,
+  scrollHeight: 2000,
+  clientHeight: 500,
+  scrollTop: 1500,
+  events: [],
+  getBoundingClientRect: () => ({ top: 50 }),
+  scrollTo(options) { this.lastScroll = options },
+  dispatchEvent(event) { this.events.push(event.type); return true },
+  querySelectorAll: () => floorRows,
+}
+for (const row of floorRows) row.parentElement = floorScrollport
+arrow.props.onClick({ currentTarget: foldedButton(floorRows[2], 3) })
+if (floorScrollport.lastScroll !== undefined) throw new Error('↑ at the floor must not start a losing smooth scroll')
+if (floorScrollport.scrollTop !== 1234) throw new Error(`↑ at the floor must land immediately: ${floorScrollport.scrollTop}`)
+if (floorScrollport.events.join(',') !== 'scroll,scrollend') {
+  throw new Error(`↑ at the floor must settle its scroll: ${floorScrollport.events.join(',')}`)
+}
 
 /* ---- re-run sits beside ↑ in a completed Turn ---- */
 const completed = assistantRerunRender({ sessionId: 'session-a', messageId: 'message-1' })
